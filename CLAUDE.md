@@ -57,5 +57,5 @@ For UI, copy, people, mobile layout, or code comments work, load the antislop sk
 - Core filter, always on: `antislop`
 - Code comments: `antislop-code`
 - Copy & text: `antislop-copywriting`
-Before starting, ask the user when antislop applies: during the work, or after it is done.
+Apply it during the work. If the user asks for it after the work is done instead, run it as a separate pass then.
 <!-- antislop:end -->
