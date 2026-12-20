@@ -72,10 +72,9 @@ export function withPolicy<T>(
 	if (policy?.timeoutMs === undefined && policy?.retry === undefined) return fn(signal);
 	if (signal?.aborted) return Promise.reject(signal.reason);
 	const { timeoutMs, retry } = policy;
-	const bare: Effect.Effect<T, unknown> = Effect.tryPromise({
-		try: (attemptSignal) => fn(signal === undefined ? attemptSignal : AbortSignal.any([signal, attemptSignal])),
-		catch: (error) => error,
-	});
+	const bare = Effect.tryPromise((attemptSignal) =>
+		fn(signal === undefined ? attemptSignal : AbortSignal.any([signal, attemptSignal])),
+	);
 	const attempt = timeoutMs === undefined ? bare : bare.pipe(Effect.timeoutOrElse({
 		duration: Duration.millis(timeoutMs),
 		orElse: () => Effect.fail(new OperationTimeoutError({ operation, timeoutMs })),
@@ -83,10 +82,14 @@ export function withPolicy<T>(
 	const attempts = Math.max(1, Math.floor(retry?.attempts ?? defaultRetry.attempts));
 	const program = retry === undefined || attempts === 1 ? attempt : Effect.retry(attempt, {
 		times: attempts - 1,
-		while: (error) => signal?.aborted !== true && (retry.retryable?.(error) ?? true),
+		while: (error) => signal?.aborted !== true && (retry.retryable?.(originalError(error)) ?? true),
 		schedule: retrySchedule(retry),
 	});
-	return unwrapExit(Effect.runPromiseExit(program, signal === undefined ? undefined : { signal }), operation, signal);
+	return unwrapExit(Effect.runPromiseExit(Effect.mapError(program, originalError), signal === undefined ? undefined : { signal }), operation, signal);
+}
+
+function originalError(error: Cause.UnknownError | OperationTimeoutError): unknown {
+	return error._tag === "UnknownError" ? error.cause : error;
 }
 
 function retrySchedule(retry: RetryOptions) {
