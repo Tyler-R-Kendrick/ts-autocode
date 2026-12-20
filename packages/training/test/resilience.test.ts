@@ -92,6 +92,18 @@ describe("withPolicy", () => {
 		expect(attempts).toBe(2);
 	});
 
+	it("does not start a policy-controlled attempt for an already aborted caller", async () => {
+		const reason = new Error("cancelled");
+		const run = vi.fn(async () => "unexpected");
+		await expect(withPolicy({ retry: { attempts: 3 } }, "op", run, AbortSignal.abort(reason))).rejects.toBe(reason);
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it("preserves a non-Error rejection through the single-attempt path", async () => {
+		const reason = { code: "rejected" };
+		await expect(withPolicy({ retry: { attempts: 1 } }, "op", async () => { throw reason; })).rejects.toBe(reason);
+	});
+
 	it("stops retrying when the caller aborts during backoff", async () => {
 		const controller = new AbortController();
 		const reason = new Error("stop now");

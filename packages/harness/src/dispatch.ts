@@ -59,27 +59,27 @@ export async function dispatchAction<T>(
 	const agent = bus.agent(actor);
 	const action = await agent(kind, payload);
 	const recordFailure = (error: unknown, detail: Readonly<Record<string, unknown>>) =>
-		Effect.ignore(promised(() => agent(failureOf(kind), { actionId: action.id, ...detail, message: errorMessage(error) })));
+		Effect.ignore(Effect.tryPromise(() => agent(failureOf(kind), { actionId: action.id, ...detail, message: errorMessage(error) })));
 	const program = Effect.gen(function* () {
 		if (gate) {
-			const decision = yield* promised(async () => gate(action, await bus.read())).pipe(
-				Effect.tapError((error) => recordFailure(error, { stage: "gate" })),
+			const decision = yield* Effect.tryPromise(async () => gate(action, await bus.read())).pipe(
+				Effect.tapError((error) => recordFailure(error.cause, { stage: "gate" })),
 			);
-			yield* promised(() => recordDecision(bus, { subject: "action", actionId: action.id, decision }));
+			yield* Effect.tryPromise(() => recordDecision(bus, { subject: "action", actionId: action.id, decision }));
 			if (decision === "fail") return yield* Effect.fail(new AgentActionDeniedError(action));
 		}
-		const result = yield* promised(async () => execute()).pipe(
-			Effect.tapError((error) => recordFailure(error, {})),
+		const result = yield* Effect.tryPromise(async () => execute()).pipe(
+			Effect.tapError((error) => recordFailure(error.cause, {})),
 		);
 		// Recorded outside the failure tap: a failing completion append surfaces
 		// as a bus error, never as a failed action.
-		yield* promised(() => agent(completionOf(kind), { actionId: action.id, result }));
+		yield* Effect.tryPromise(() => agent(completionOf(kind), { actionId: action.id, result }));
 		return result;
 	});
-	return runUnwrapped(program);
+	return runUnwrapped(Effect.mapError(program, (error) =>
+		error instanceof AgentActionDeniedError ? error : error.cause,
+	));
 }
-
-const promised = <A>(fn: () => Promise<A>) => Effect.tryPromise({ try: fn, catch: (error) => error });
 
 /** Settles the pipeline into promise semantics, rejecting with the original
  * error rather than Effect's fiber wrapper. */

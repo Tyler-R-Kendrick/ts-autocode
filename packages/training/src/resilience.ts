@@ -1,4 +1,4 @@
-import { Cause, Data, Duration, Effect, Exit, Option, Schedule } from "effect";
+import { Cause, Data, Duration, Effect, Exit, Schedule } from "effect";
 
 import { OperationInterruptedError } from "./errors.js";
 
@@ -70,37 +70,34 @@ export function withPolicy<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	if (policy?.timeoutMs === undefined && policy?.retry === undefined) return fn(signal);
+	if (signal?.aborted) return Promise.reject(signal.reason);
 	const { timeoutMs, retry } = policy;
-	const bare: Effect.Effect<T, unknown> = Effect.tryPromise({
-		try: (attemptSignal) => fn(signal === undefined ? attemptSignal : AbortSignal.any([signal, attemptSignal])),
-		catch: (error) => error,
-	});
-	const attempt = timeoutMs === undefined ? bare : bare.pipe(Effect.timeoutFail({
-		duration: Duration.millis(timeoutMs),
-		onTimeout: () => new OperationTimeoutError({ operation, timeoutMs }),
-	}));
-	return unwrapExit(
-		Effect.runPromiseExit(
-			Effect.retry(attempt, retrySchedule(retry ?? {}, signal)),
-			signal === undefined ? undefined : { signal },
-		),
-		operation,
-		signal,
+	const bare = Effect.tryPromise((attemptSignal) =>
+		fn(signal === undefined ? attemptSignal : AbortSignal.any([signal, attemptSignal])),
 	);
+	const attempt = timeoutMs === undefined ? bare : bare.pipe(Effect.timeoutOrElse({
+		duration: Duration.millis(timeoutMs),
+		orElse: () => Effect.fail(new OperationTimeoutError({ operation, timeoutMs })),
+	}));
+	const attempts = Math.max(1, Math.floor(retry?.attempts ?? defaultRetry.attempts));
+	const program = retry === undefined || attempts === 1 ? attempt : Effect.retry(attempt, {
+		times: attempts - 1,
+		while: (error) => signal?.aborted !== true && (retry.retryable?.(originalError(error)) ?? true),
+		schedule: retrySchedule(retry),
+	});
+	return unwrapExit(Effect.runPromiseExit(Effect.mapError(program, originalError), signal === undefined ? undefined : { signal }), operation, signal);
 }
 
-function retrySchedule(retry: RetryOptions, signal: AbortSignal | undefined): Schedule.Schedule<unknown, unknown> {
-	const attempts = Math.max(1, Math.floor(retry.attempts ?? defaultRetry.attempts));
-	const retryable = retry.retryable ?? (() => true);
-	const capped = Schedule.exponential(Duration.millis(retry.delayMs ?? defaultRetry.delayMs)).pipe(
-		// Union takes the shorter interval, capping the exponential growth.
-		Schedule.union(Schedule.spaced(Duration.millis(retry.maxDelayMs ?? defaultRetry.maxDelayMs))),
-	);
-	const backoff = (retry.jitter ?? defaultRetry.jitter) ? Schedule.jittered(capped) : capped;
-	return backoff.pipe(
-		Schedule.intersect(Schedule.recurs(attempts - 1)),
-		Schedule.whileInput((error: unknown) => signal?.aborted !== true && retryable(error)),
-	);
+function originalError(error: Cause.UnknownError | OperationTimeoutError): unknown {
+	return error._tag === "UnknownError" ? error.cause : error;
+}
+
+function retrySchedule(retry: RetryOptions) {
+	const capped = Schedule.min([
+		Schedule.exponential(Duration.millis(retry.delayMs ?? defaultRetry.delayMs)),
+		Schedule.spaced(Duration.millis(retry.maxDelayMs ?? defaultRetry.maxDelayMs)),
+	]);
+	return (retry.jitter ?? defaultRetry.jitter) ? Schedule.jittered(capped) : capped;
 }
 
 /** Settles an Effect exit into promise semantics: the typed failure or defect
@@ -108,10 +105,7 @@ function retrySchedule(retry: RetryOptions, signal: AbortSignal | undefined): Sc
 async function unwrapExit<T>(exit: Promise<Exit.Exit<T, unknown>>, operation: string, signal?: AbortSignal): Promise<T> {
 	const settled = await exit;
 	if (Exit.isSuccess(settled)) return settled.value;
-	const failure = Cause.failureOption(settled.cause);
-	if (Option.isSome(failure)) throw failure.value;
-	const defect = Cause.dieOption(settled.cause);
-	if (Option.isSome(defect)) throw defect.value;
+	if (!Cause.hasInterruptsOnly(settled.cause)) throw Cause.squash(settled.cause);
 	signal?.throwIfAborted();
 	throw new OperationInterruptedError(operation);
 }
